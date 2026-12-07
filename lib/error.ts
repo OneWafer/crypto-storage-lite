@@ -9,12 +9,14 @@
 export type StorageErrorCode =
 	/** The current environment does not expose `crypto.getRandomValues` */
 	| 'CRYPTO_UNAVAILABLE'
-	/** Decryption or integrity verification failed (tampered, foreign or wrong key) */
+	/** Decryption or integrity verification failed, or this driver refused a plaintext record */
 	| 'DECRYPT_FAILED'
 	/** The value could not be serialized to JSON */
 	| 'SERIALIZE_FAILED'
 	/** The stored string is not in a format this library understands */
 	| 'PARSE_FAILED'
+	/** The stored value failed the caller-supplied validator */
+	| 'VALIDATION_FAILED'
 	/** The storage quota was exceeded */
 	| 'QUOTA_EXCEEDED'
 	/** The storage area exists but the environment refuses access to it */
@@ -27,17 +29,25 @@ export type StorageErrorCode =
 /**
  * Error used for storage and data failures; invalid options use `TypeError`.
  * Carries a stable `code` so callers can branch without string matching,
- * and preserves `cause` for debugging.
+ * the logical `key` when the failure is about one record, and `cause` for debugging.
  */
 export class StorageError extends Error {
 	readonly code: StorageErrorCode
+	/**
+	 * Logical key for this failure. Declared so it is absent, not `undefined`,
+	 * when the caller did not pass one — same shape as `cause`.
+	 */
+	declare readonly key?: string
 
-	constructor(message: string, code: StorageErrorCode, options?: { cause?: unknown }) {
+	constructor(message: string, code: StorageErrorCode, options?: { cause?: unknown; key?: string }) {
 		super(message)
 		this.name = 'StorageError'
 		this.code = code
 		if (options?.cause !== undefined) {
 			this.cause = options.cause
+		}
+		if (options?.key !== undefined) {
+			this.key = options.key
 		}
 	}
 }

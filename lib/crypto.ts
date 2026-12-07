@@ -79,12 +79,13 @@ const fromBase64 = (value: string): Uint8Array<ArrayBuffer> => {
  * ciphertext or a different context fails authentication. Copying a payload
  * into an identical context, including replaying an older payload, is not detected.
  *
+ * @param key AES-256 key. Omit it to use the active global key, or the built-in key.
  * @returns `<iv>.<ciphertext>` in base64
  */
-export const encrypt = (plaintext: string, context = ''): string => {
+export const encrypt = (plaintext: string, context = '', key?: Uint8Array): string => {
 	const iv = randomBytes(IV_BYTES)
 	const aad = context ? encoder.encode(context) : undefined
-	const sealed = gcm(currentKey(), iv, aad).encrypt(encoder.encode(plaintext))
+	const sealed = gcm(key ?? currentKey(), iv, aad).encrypt(encoder.encode(plaintext))
 
 	return `${toBase64(iv)}${SEPARATOR}${toBase64(sealed)}`
 }
@@ -92,9 +93,9 @@ export const encrypt = (plaintext: string, context = ''): string => {
 /**
  * Decrypt a payload produced by {@link encrypt}. Throws `DECRYPT_FAILED` when
  * the data was modified, moved to another key, or written with a different key
- * or library version.
+ * or library version. `key` defaults the same way as in {@link encrypt}.
  */
-export const decrypt = (payload: string, context = ''): string => {
+export const decrypt = (payload: string, context = '', key?: Uint8Array): string => {
 	const separatorIndex = payload.indexOf(SEPARATOR)
 	if (separatorIndex <= 0 || separatorIndex === payload.length - 1) {
 		throw new StorageError('Encrypted payload is malformed', 'PARSE_FAILED')
@@ -108,7 +109,7 @@ export const decrypt = (payload: string, context = ''): string => {
 
 	try {
 		const aad = context ? encoder.encode(context) : undefined
-		return decoder.decode(gcm(currentKey(), iv, aad).decrypt(ciphertext))
+		return decoder.decode(gcm(key ?? currentKey(), iv, aad).decrypt(ciphertext))
 	} catch (error) {
 		throw new StorageError(
 			'Decryption failed: the stored data has been tampered with, or it was written by an incompatible version of this library or a different key.',

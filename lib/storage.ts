@@ -2,7 +2,7 @@
  * @Author: OneWafer
  * @Description: Storage factory shared by the localStorage and sessionStorage drivers
  */
-import { getConfig } from './config.js'
+import { assertOnError, copyAesKey, getConfig, type OnError } from './config.js'
 import { decrypt, encrypt } from './crypto.js'
 import { isBlockedError, isQuotaError, isStorageError, StorageError } from './error.js'
 
@@ -18,6 +18,10 @@ const PLAIN_PREFIX = 'cs1p:'
 const ENCRYPTED_PREFIX = 'cs1e:'
 
 const PROBE_SUFFIX = '__crypto-storage-lite_probe__'
+/** A storage area that reports every probe name as taken cannot be probed safely. */
+const PROBE_ATTEMPTS = 8
+/** A prefix ending in a letter or number also matches longer names (`app` owns `apple`). */
+const PREFIX_RUNS_ON = /[\p{L}\p{N}]$/u
 let probeSequence = 0
 
 export interface SetOptions {
@@ -28,9 +32,11 @@ export interface SetOptions {
 export interface StorageDriver {
 	/**
 	 * Read a value. Returns `null` when the key is missing or its format is foreign.
-	 * Invalid data and rejected validation follow `onError` (throwing by default).
+	 * Without `validate` the result is `unknown`. Invalid data and rejected
+	 * validation follow `onError` (throwing by default).
 	 */
-	get<T = unknown>(key: string, validate?: (value: unknown) => value is T): T | null
+	get(key: string): unknown
+	get<T>(key: string, validate: (value: unknown) => value is T): T | null
 	/** Write a value. Encrypted when `options.encrypt` or the driver default says so. */
 	set(key: string, value: unknown, options?: SetOptions): void
 	/** Whether a value written by this library exists under the key. */
@@ -56,11 +62,29 @@ export interface CreateStorageOptions {
 	/**
 	 * Exclusive namespace prepended to every key in the underlying storage.
 	 * `keys()` / `clear()` / `remove()` select all keys by this prefix, including
-	 * values without a recognised format tag. Use a non-overlapping prefix.
+	 * values without a recognised format tag. A non-empty prefix must end with a
+	 * separator (`app:`) so it does not also own longer names such as `apple`.
 	 */
 	prefix?: string
 	/** Encrypt every write by default for this driver. Overrides the global setting. */
 	encrypt?: boolean
+	/**
+	 * 32-byte AES-256 key for this driver. Overrides the global key. Copied at
+	 * creation: later changes to the caller's buffer or to `configureStorage()`
+	 * do not affect this driver. Omit it to follow the global key.
+	 */
+	key?: Uint8Array
+	/**
+	 * Read-error policy for this driver. Overrides the global `onError`.
+	 * Writes and deletes still throw.
+	 */
+	onError?: OnError
+	/**
+	 * When `false`, a plaintext `cs1p:` record fails with `DECRYPT_FAILED`.
+	 * Defaults to `true`, so previously written plaintext stays readable.
+	 * `has()` still answers from the format tag alone.
+	 */
+	acceptPlain?: boolean
 }
 
 /** Minimal in-memory `Storage` stand-in, used when no storage area is usable (SSR, blocked storage). */
@@ -99,6 +123,24 @@ const createMemoryArea = (): Storage => {
 
 const describeKey = (key: string): string => `"${key}"`
 
+function assertStorageKey(key: unknown): asserts key is string {
+	if (typeof key !== 'string') throw new TypeError('`key` must be a string.')
+}
+
+/**
+ * Attach the logical key to a library error that was raised below the storage
+ * API. The original `cause` is kept so callers can still see the underlying failure.
+ */
+const withKey = (key: string, error: unknown): never => {
+	if (error instanceof StorageError && error.key === undefined) {
+		throw new StorageError(error.message, error.code, {
+			...(error.cause !== undefined ? { cause: error.cause } : {}),
+			key
+		})
+	}
+	throw error
+}
+
 /** Internal marker thrown by the replacer, which has no key name to report. */
 class OpaqueValueError extends Error {}
 
@@ -122,7 +164,8 @@ const serializeValue = (key: string, value: unknown): string => {
 	if (value === undefined) {
 		throw new StorageError(
 			`Cannot store ${describeKey(key)}: the value is undefined. Use \`remove()\` to delete a key.`,
-			'SERIALIZE_FAILED'
+			'SERIALIZE_FAILED',
+			{ key }
 		)
 	}
 
@@ -135,13 +178,13 @@ const serializeValue = (key: string, value: unknown): string => {
 			throw new StorageError(
 				`Cannot store ${describeKey(key)}: the value contains or converts to ${error.message}, which JSON cannot represent.`,
 				'SERIALIZE_FAILED',
-				{ cause: error }
+				{ cause: error, key }
 			)
 		}
 		throw new StorageError(
 			`Cannot serialize the value of ${describeKey(key)}: JSON serialization failed (for example, a circular reference, a BigInt or a throwing toJSON method).`,
 			'SERIALIZE_FAILED',
-			{ cause: error }
+			{ cause: error, key }
 		)
 	}
 }
@@ -151,7 +194,8 @@ const parseValue = (key: string, json: string): unknown => {
 		return JSON.parse(json)
 	} catch (error) {
 		throw new StorageError(`Stored value of ${describeKey(key)} is not valid JSON.`, 'PARSE_FAILED', {
-			cause: error
+			cause: error,
+			key
 		})
 	}
 }
@@ -184,12 +228,25 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 	if (options.id !== undefined && typeof options.id !== 'string') throw new TypeError('`id` must be a string.')
 	if (options.prefix !== undefined && typeof options.prefix !== 'string')
 		throw new TypeError('`prefix` must be a string.')
+	if (typeof options.prefix === 'string' && options.prefix !== '' && PREFIX_RUNS_ON.test(options.prefix)) {
+		throw new TypeError('`prefix` must end with a separator, for example "app:".')
+	}
 	if (options.encrypt !== undefined && typeof options.encrypt !== 'boolean') {
 		throw new TypeError('`encrypt` must be a boolean.')
 	}
+	if (options.acceptPlain !== undefined && typeof options.acceptPlain !== 'boolean') {
+		throw new TypeError('`acceptPlain` must be a boolean.')
+	}
+	if (options.onError !== undefined) assertOnError(options.onError)
+	// Copied here so a later mutation of the caller's buffer cannot change this driver.
+	const driverKey = options.key === undefined ? undefined : copyAesKey(options.key)
 
 	const id = options.id ?? 'default'
 	const prefix = options.prefix ?? ''
+	// Snapshotted so mutating the options object later cannot change this driver.
+	const encryptWrites = options.encrypt
+	const driverOnError = options.onError
+	const acceptPlain = options.acceptPlain ?? true
 	const memoryArea = createMemoryArea()
 
 	/** `null` until the first probe; then whether the resolved area actually accepts writes. */
@@ -203,7 +260,9 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 	 *
 	 * A full quota is *not* a reason to abandon the real area: reads still work,
 	 * and falling back to memory would hide everything already stored there. The
-	 * user then gets an honest `QUOTA_EXCEEDED` on write instead.
+	 * user then gets an honest `QUOTA_EXCEEDED` on write instead. The search for
+	 * a free probe name is bounded so a storage area that reports every name as
+	 * taken cannot wedge the first call.
 	 */
 	const probeWritable = (store: Storage): boolean => {
 		const probePrefix = `${prefix}${PROBE_SUFFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-`
@@ -211,12 +270,14 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 		let attempted = false
 		let writable = false
 		try {
-			do {
+			for (let attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
 				name = `${probePrefix}${probeSequence++}`
-			} while (store.getItem(name) !== null)
-			attempted = true
-			store.setItem(name, '1')
-			writable = store.getItem(name) === '1'
+				if (store.getItem(name) !== null) continue
+				attempted = true
+				store.setItem(name, '1')
+				writable = store.getItem(name) === '1'
+				break
+			}
 		} catch (error) {
 			writable = isQuotaError(error)
 		} finally {
@@ -254,14 +315,15 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 	}
 
 	/**
-	 * Run a storage operation, applying the configured `onError` policy to
-	 * library errors on read paths.
+	 * Run a storage operation, applying this driver's `onError` policy, or the
+	 * global one when the driver did not set its own. Library errors on read
+	 * paths become a miss; everything else propagates.
 	 */
 	const read = <T>(operation: () => T): T | null => {
 		try {
 			return operation()
 		} catch (error) {
-			const { onError } = getConfig()
+			const onError = driverOnError ?? getConfig().onError
 			if (onError === 'throw' || !isStorageError(error)) throw error
 
 			if (typeof onError === 'function') onError(error)
@@ -274,10 +336,8 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 		try {
 			return area().getItem(key)
 		} catch (error) {
-			// Access was refused, not just a bad value: stop trusting the real area.
-			// Any other failure is left alone so a transient error does not
-			// permanently downgrade the driver to memory.
-			if (isBlockedError(error)) persistent = false
+			// A blocked read stays on the real area. Downgrading here would hide
+			// stored data behind an empty memory store after a single refusal.
 			throw new StorageError(`Cannot read ${describeKey(key)} from storage.`, 'READ_FAILED', { cause: error })
 		}
 	}
@@ -291,7 +351,7 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 		}
 	}
 
-	const removeItem = (name: string): void => {
+	const removeItem = (name: string, key: string): void => {
 		try {
 			area().removeItem(name)
 		} catch (error) {
@@ -299,10 +359,10 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 				throw new StorageError(
 					`Cannot delete ${describeKey(name)}: storage access is blocked in this environment.`,
 					'STORAGE_UNAVAILABLE',
-					{ cause: error }
+					{ cause: error, key }
 				)
 			}
-			throw new StorageError(`Cannot delete ${describeKey(name)}.`, 'WRITE_FAILED', { cause: error })
+			throw new StorageError(`Cannot delete ${describeKey(name)}.`, 'WRITE_FAILED', { cause: error, key })
 		}
 	}
 
@@ -315,70 +375,101 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 	 * and fully qualified key. Different authenticated contexts fail to decrypt;
 	 * identical contexts and plain records are not isolated by the driver instance.
 	 */
+	const authenticatedContext = (key: string): string => `${id}\u0000${prefix}${key}`
+
 	const decodeValue = (key: string, raw: string): unknown => {
-		if (raw.startsWith(ENCRYPTED_PREFIX)) {
-			return parseValue(key, decrypt(raw.slice(ENCRYPTED_PREFIX.length), `${id}\u0000${prefix}${key}`))
+		try {
+			if (raw.startsWith(ENCRYPTED_PREFIX)) {
+				return parseValue(key, decrypt(raw.slice(ENCRYPTED_PREFIX.length), authenticatedContext(key), driverKey))
+			}
+			// Plaintext stays readable unless this driver opts into strict reads.
+			// `has()` does not consult this flag: existence is still the format tag.
+			if (!acceptPlain) {
+				throw new StorageError(
+					`Stored value of ${describeKey(key)} is plaintext, which this driver does not accept.`,
+					'DECRYPT_FAILED',
+					{ key }
+				)
+			}
+			return parseValue(key, raw.slice(PLAIN_PREFIX.length))
+		} catch (error) {
+			throw withKey(key, error)
 		}
-		return parseValue(key, raw.slice(PLAIN_PREFIX.length))
 	}
 
 	/** Raw value under the key, but only when this library wrote it. */
 	const ownedRaw = (key: string): string | null => {
-		const raw = getItem(prefix + key)
+		let raw: string | null
+		try {
+			raw = getItem(prefix + key)
+		} catch (error) {
+			throw withKey(key, error)
+		}
 		return isOwned(raw) ? raw : null
 	}
 
-	const get = <T = unknown>(key: string, validate?: (value: unknown) => value is T): T | null =>
-		read(() => {
+	function get(key: string): unknown
+	function get<T>(key: string, validate: (value: unknown) => value is T): T | null
+	function get(key: string, validate?: (value: unknown) => boolean): unknown {
+		assertStorageKey(key)
+		return read(() => {
 			const raw = ownedRaw(key)
 			if (raw === null) return null
 
 			const value = decodeValue(key, raw)
 			if (validate && !validate(value)) {
-				throw new StorageError(`Stored value of ${describeKey(key)} failed validation.`, 'PARSE_FAILED')
+				throw new StorageError(`Stored value of ${describeKey(key)} failed validation.`, 'VALIDATION_FAILED', { key })
 			}
-			return value as T
+			return value
 		})
+	}
 
 	const set = (key: string, value: unknown, setOptions?: SetOptions): void => {
+		assertStorageKey(key)
 		if (setOptions !== undefined && (typeof setOptions !== 'object' || setOptions === null)) {
 			throw new TypeError('Set options must be an object.')
 		}
-		// Per-call option > driver option > global default.
-		const encryptThis = setOptions?.encrypt ?? options.encrypt ?? getConfig().encryptByDefault
-		if (
-			typeof encryptThis !== 'boolean' ||
-			(setOptions?.encrypt !== undefined && typeof setOptions.encrypt !== 'boolean')
-		) {
+		if (setOptions?.encrypt !== undefined && typeof setOptions.encrypt !== 'boolean') {
 			throw new TypeError('`encrypt` must be a boolean.')
 		}
+		// Per-call option > driver option (fixed at creation) > global default.
+		const encryptThis = setOptions?.encrypt ?? encryptWrites ?? getConfig().encryptByDefault
 		const json = serializeValue(key, value)
-		const data = encryptThis
-			? `${ENCRYPTED_PREFIX}${encrypt(json, `${id}\u0000${prefix}${key}`)}`
-			: `${PLAIN_PREFIX}${json}`
+		let data: string
+		try {
+			data = encryptThis
+				? `${ENCRYPTED_PREFIX}${encrypt(json, authenticatedContext(key), driverKey)}`
+				: `${PLAIN_PREFIX}${json}`
+		} catch (error) {
+			throw withKey(key, error)
+		}
 
 		try {
 			area().setItem(prefix + key, data)
 		} catch (error) {
 			if (isQuotaError(error)) {
 				throw new StorageError(`Cannot write ${describeKey(key)}: the storage quota is exceeded.`, 'QUOTA_EXCEEDED', {
-					cause: error
+					cause: error,
+					key
 				})
 			}
 			if (isBlockedError(error)) {
 				throw new StorageError(
 					`Cannot write ${describeKey(key)}: storage access is blocked in this environment.`,
 					'STORAGE_UNAVAILABLE',
-					{ cause: error }
+					{ cause: error, key }
 				)
 			}
-			throw new StorageError(`Cannot write ${describeKey(key)}.`, 'WRITE_FAILED', { cause: error })
+			throw new StorageError(`Cannot write ${describeKey(key)}.`, 'WRITE_FAILED', { cause: error, key })
 		}
 	}
 
 	// `read` yields `null` under the `ignore` policy; coerce so `has` stays a boolean.
 	// Existence is the format tag alone: no decryption needed to answer it.
-	const has = (key: string): boolean => read(() => ownedRaw(key) !== null) ?? false
+	const has = (key: string): boolean => {
+		assertStorageKey(key)
+		return read(() => ownedRaw(key) !== null) ?? false
+	}
 
 	/**
 	 * Names of every key this driver owns, as stored (prefix included).
@@ -412,14 +503,23 @@ export const createStorage = (resolveArea: () => Storage | null, options: Create
 	const ownedKeys = (): string[] => scanOwned().map(name => (prefix ? name.slice(prefix.length) : name))
 
 	const remove = (key: string): void => {
+		assertStorageKey(key)
 		// Without a namespace, only delete a key this library actually wrote.
-		if (!prefix && !isOwned(getItem(key))) return
-		removeItem(prefix + key)
+		if (!prefix) {
+			let raw: string | null
+			try {
+				raw = getItem(key)
+			} catch (error) {
+				throw withKey(key, error)
+			}
+			if (!isOwned(raw)) return
+		}
+		removeItem(prefix + key, key)
 	}
 
 	/** Remove tagged keys, or all keys inside the driver's exclusive namespace. */
 	const clear = (): void => {
-		for (const name of scanOwned()) removeItem(name)
+		for (const name of scanOwned()) removeItem(name, prefix ? name.slice(prefix.length) : name)
 	}
 
 	const clearAll = (): void => {

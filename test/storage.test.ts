@@ -2,10 +2,11 @@
  * @Author: OneWafer
  * @Description: Tests for the storage driver: values, ownership, encryption and isolation
  */
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { configureStorage, resetConfig } from '../lib/config'
+import type { StorageError } from '../lib/error'
 import { createStorage } from '../lib/storage'
-import { createFakeArea, type FakeArea } from './helpers'
+import { createFailableArea, createFakeArea, type FakeArea, namedError } from './helpers'
 
 const build = (
 	options = {},
@@ -17,6 +18,10 @@ const build = (
 
 beforeEach(() => {
 	resetConfig()
+})
+
+afterEach(() => {
+	vi.restoreAllMocks()
 })
 
 describe('values', () => {
@@ -162,11 +167,49 @@ describe('runtime option validation', () => {
 	})
 
 	it('continues accepting empty and Unicode identities and prefixes', () => {
-		for (const value of ['', '应用:', 'with spaces']) {
-			const { driver } = build({ id: value, prefix: value })
+		const cases = [
+			{ id: '', prefix: '' },
+			{ id: '应用', prefix: '应用:' },
+			{ id: 'with spaces', prefix: 'sp:' }
+		]
+		for (const options of cases) {
+			const { driver } = build(options)
 			driver.set('k', 'secret', { encrypt: true })
 			expect(driver.get('k')).toBe('secret')
 		}
+	})
+
+	it('rejects a prefix that would also match longer key names', () => {
+		for (const prefix of ['app', '应用', 'with spaces']) {
+			expect(() => createStorage(() => null, { prefix })).toThrowError(TypeError)
+		}
+	})
+
+	it('rejects an invalid driver key, error policy or plaintext policy', () => {
+		expect(() => createStorage(() => null, { key: new Uint8Array(16) })).toThrowError(TypeError)
+		expect(() => createStorage(() => null, { onError: 'nope' as never })).toThrowError(TypeError)
+		for (const value of [null, 0, 'false']) {
+			expect(() => createStorage(() => null, { acceptPlain: value as never })).toThrowError(TypeError)
+		}
+	})
+
+	it('stores an empty string key', () => {
+		const { driver } = build()
+		driver.set('', 1)
+		expect(driver.has('')).toBe(true)
+		expect(driver.get('')).toBe(1)
+		expect(driver.keys()).toEqual([''])
+	})
+
+	it('rejects a non-string key before touching storage', () => {
+		const { driver, fake } = build()
+		for (const key of [1, null, undefined, {}, ['a']]) {
+			expect(() => driver.get(key as never)).toThrowError(TypeError)
+			expect(() => driver.set(key as never, 1)).toThrowError(TypeError)
+			expect(() => driver.has(key as never)).toThrowError(TypeError)
+			expect(() => driver.remove(key as never)).toThrowError(TypeError)
+		}
+		expect(fake.raw.size).toBe(0)
 	})
 })
 
@@ -182,7 +225,11 @@ describe('get with a validator', () => {
 		const { driver } = build()
 		driver.set('user', { name: 'ada' })
 		expect(() => driver.get('user', (v): v is string => typeof v === 'string')).toThrowError(
-			expect.objectContaining({ code: 'PARSE_FAILED', message: expect.stringContaining('failed validation') })
+			expect.objectContaining({
+				code: 'VALIDATION_FAILED',
+				key: 'user',
+				message: expect.stringContaining('failed validation')
+			})
 		)
 	})
 
@@ -290,6 +337,14 @@ describe('encryption', () => {
 		expect(driver.get('b')).toBe('y')
 	})
 
+	it('keeps the encryption default taken at creation', () => {
+		const options = { encrypt: true }
+		const { driver, fake } = build(options)
+		options.encrypt = false
+		driver.set('a', 'x')
+		expect(fake.raw.get('a')!.startsWith('cs1e:')).toBe(true)
+	})
+
 	it('lets the driver option override the global default', () => {
 		configureStorage({ encryptByDefault: false })
 		const { driver, fake } = build({ encrypt: true })
@@ -302,6 +357,58 @@ describe('encryption', () => {
 	it('continues reading plain data when the driver encrypts writes by default', () => {
 		const { driver } = build({ encrypt: true }, { existing: 'cs1p:"plain value"' })
 		expect(driver.get('existing')).toBe('plain value')
+	})
+
+	it('rejects plaintext when the driver opts out, without treating the key as missing', () => {
+		const { driver, fake } = build({ acceptPlain: false, encrypt: true }, { existing: 'cs1p:"plain value"' })
+		expect(driver.has('existing')).toBe(true)
+		expect(() => driver.get('existing')).toThrowError(
+			expect.objectContaining({ code: 'DECRYPT_FAILED', key: 'existing' })
+		)
+		driver.set('fresh', 'cipher')
+		expect(fake.raw.get('fresh')!.startsWith('cs1e:')).toBe(true)
+		expect(driver.get('fresh')).toBe('cipher')
+	})
+
+	it('uses a driver key independently of the global key and the caller buffer', () => {
+		const fake = createFakeArea()
+		const key = new Uint8Array(32).fill(4)
+		const driver = createStorage(() => fake.area, { id: 'app', prefix: 'app:', key, encrypt: true })
+		driver.set('token', 'secret')
+		key.fill(9)
+		configureStorage({ key: new Uint8Array(32).fill(1) })
+		expect(driver.get('token')).toBe('secret')
+
+		const reader = createStorage(() => fake.area, {
+			id: 'app',
+			prefix: 'app:',
+			key: new Uint8Array(32).fill(4),
+			encrypt: true
+		})
+		expect(reader.get('token')).toBe('secret')
+		const outsider = createStorage(() => fake.area, { id: 'app', prefix: 'app:', encrypt: true })
+		expect(() => outsider.get('token')).toThrowError(expect.objectContaining({ code: 'DECRYPT_FAILED', key: 'token' }))
+	})
+
+	it('uses the driver error policy ahead of the global one, and not for writes', () => {
+		configureStorage({ onError: 'throw' })
+		const seen: StorageError[] = []
+		const fake = createFakeArea({ k: 'cs1p:{not json' })
+		const driver = createStorage(() => fake.area, { onError: error => seen.push(error) })
+		expect(driver.get('k')).toBeNull()
+		expect(seen.map(error => error.code)).toEqual(['PARSE_FAILED'])
+		expect(seen[0]!.key).toBe('k')
+
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+		const quiet = createStorage(() => fake.area, { onError: 'ignore' })
+		expect(quiet.get('k')).toBeNull()
+		expect(warning).toHaveBeenCalledTimes(1)
+
+		const blocked = createFailableArea()
+		const writing = createStorage(() => blocked.area, { onError: 'ignore' })
+		writing.set('keep', 1)
+		blocked.fail(['setItem'], namedError('QuotaExceededError'))
+		expect(() => writing.set('k', 1)).toThrowError(expect.objectContaining({ code: 'QUOTA_EXCEEDED', key: 'k' }))
 	})
 
 	it('refuses to write encrypted data when getRandomValues is unavailable', () => {

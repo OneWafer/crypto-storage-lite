@@ -19,6 +19,11 @@ describe('StorageError', () => {
 	it('has no cause property when none is given', () => {
 		expect('cause' in new StorageError('m', 'WRITE_FAILED')).toBe(false)
 	})
+
+	it('carries the logical key only when one is given', () => {
+		expect(new StorageError('m', 'PARSE_FAILED', { key: 'token' }).key).toBe('token')
+		expect('key' in new StorageError('m', 'WRITE_FAILED')).toBe(false)
+	})
 })
 
 describe('isStorageError', () => {

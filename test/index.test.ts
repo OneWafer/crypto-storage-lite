@@ -51,9 +51,13 @@ describe('public API', () => {
 })
 
 describe('local and session drivers', () => {
-	it('are in memory under Node, which has no Web Storage', () => {
-		expect(local.isPersistent).toBe(false)
-		expect(session.isPersistent).toBe(false)
+	it('uses memory when this process has no platform storage', () => {
+		// Current Node exposes sessionStorage without a localStorage file, and
+		// localStorage itself stays missing. Persistence follows that split.
+		const localArea = api.resolveWebStorage('localStorage')()
+		const sessionArea = api.resolveWebStorage('sessionStorage')()
+		expect(local.isPersistent).toBe(localArea !== null)
+		expect(session.isPersistent).toBe(sessionArea !== null)
 	})
 
 	it('round-trip values independently', () => {
@@ -77,7 +81,9 @@ describe('local and session drivers', () => {
 	})
 
 	it('resolveWebStorage returns a lazy accessor that tolerates a missing global', () => {
-		expect(api.resolveWebStorage('localStorage')()).toBeNull()
-		expect(api.resolveWebStorage('sessionStorage')()).toBeNull()
+		for (const name of ['localStorage', 'sessionStorage'] as const) {
+			const area = api.resolveWebStorage(name)()
+			expect(area === null || typeof area.getItem === 'function').toBe(true)
+		}
 	})
 })

@@ -43,6 +43,22 @@ const typedArrayName = Object.getOwnPropertyDescriptor(
 	Symbol.toStringTag
 )?.get
 
+/** Runtime check for `onError`. The static type alone does not cover values from JavaScript callers. */
+export function assertOnError(onError: unknown): asserts onError is OnError {
+	if (onError !== 'throw' && onError !== 'ignore' && typeof onError !== 'function') {
+		throw new TypeError('`onError` must be "throw", "ignore" or a handler function.')
+	}
+}
+
+/** Validate and copy an AES-256 key so the caller can reuse or mutate the original buffer. */
+export const copyAesKey = (key: unknown): Uint8Array => {
+	const view = key as Uint8Array
+	if (!ArrayBuffer.isView(key) || typedArrayName?.call(key) !== 'Uint8Array' || view.length !== KEY_BYTES) {
+		throw new TypeError(`\`key\` must be a ${KEY_BYTES}-byte Uint8Array (AES-256).`)
+	}
+	return new Uint8Array(view)
+}
+
 const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
 	onError: 'throw',
 	encryptByDefault: false,
@@ -66,24 +82,18 @@ export const configureStorage = (next: StorageConfig): void => {
 	if (typeof next !== 'object' || next === null) throw new TypeError('Storage configuration must be an object.')
 	const { onError, encryptByDefault, key } = next
 
-	if (onError !== undefined && onError !== 'throw' && onError !== 'ignore' && typeof onError !== 'function') {
-		throw new TypeError('`onError` must be "throw", "ignore" or a handler function.')
-	}
+	if (onError !== undefined) assertOnError(onError)
 	if (encryptByDefault !== undefined && typeof encryptByDefault !== 'boolean') {
 		throw new TypeError('`encryptByDefault` must be a boolean.')
 	}
-	if (
-		key !== undefined &&
-		(!ArrayBuffer.isView(key) || typedArrayName?.call(key) !== 'Uint8Array' || key.length !== KEY_BYTES)
-	) {
-		throw new TypeError(`\`key\` must be a ${KEY_BYTES}-byte Uint8Array (AES-256).`)
-	}
+	// Copy so later mutations of the caller's buffer cannot change the key.
+	// Validate first so a bad key cannot leave a half-applied configuration.
+	const nextKey = key === undefined ? undefined : copyAesKey(key)
 
 	config = Object.freeze({
 		onError: onError ?? config.onError,
 		encryptByDefault: encryptByDefault ?? config.encryptByDefault,
-		// Copy so later mutations of the caller's buffer cannot change the key.
-		key: key !== undefined ? new Uint8Array(key) : config.key
+		key: nextKey ?? config.key
 	})
 }
 

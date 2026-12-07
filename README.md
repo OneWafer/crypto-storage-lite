@@ -80,7 +80,8 @@ Every driver implements the same `StorageDriver` interface:
 
 | Method                      | Returns     | Notes                                       |
 | --------------------------- | ----------- | ------------------------------------------- |
-| `get<T>(key, validate?)`    | `T \| null` | `null` when missing or foreign              |
+| `get(key)`                  | `unknown`   | `null` when missing or foreign              |
+| `get(key, validate)`        | `T \| null` | type guard narrows the value                |
 | `set(key, value, options?)` | `void`      | `{ encrypt? }` overrides the default        |
 | `has(key)`                  | `boolean`   | checks the format tag; never decrypts       |
 | `remove(key)`               | `void`      | tagged key, or any key in your namespace    |
@@ -89,8 +90,9 @@ Every driver implements the same `StorageDriver` interface:
 | `keys()`                    | `string[]`  | tagged keys, or all names in your namespace |
 | `isPersistent`              | `boolean`   | `false` on the in-memory fallback           |
 
-`validate` is an optional type guard. A value that fails it is treated like
-corrupted data and goes through `onError`:
+`get(key)` returns `unknown` (`null` when the key is missing or foreign). Pass a
+type guard to narrow the result. A value that fails it is `VALIDATION_FAILED`
+and goes through `onError`:
 
 ```ts
 const user = local.get('user', (v): v is { name: string } => typeof v === 'object' && v !== null && 'name' in v)
@@ -112,7 +114,8 @@ configureStorage({
   a handler receives the error and returns the same miss; `'throw'` (the default)
   throws. Errors thrown by a validator that are not `StorageError` are not swallowed.
 - `encryptByDefault` affects writes only. Override it per call with `{ encrypt: false }`.
-  Reads still accept both plain and encrypted records; this is not a strict encryption mode.
+  Reads still accept both plain and encrypted records unless a driver sets
+  `acceptPlain: false`. That is not a strict encryption mode by itself.
 - `key` replaces the built-in key and must be a 32-byte `Uint8Array`. A custom key
   requires appropriate key management — see [Security notes](#security-notes).
   Changing or resetting it affects every driver immediately: old ciphertext needs
@@ -122,9 +125,11 @@ configureStorage({
   the library. Never change global configuration per SSR request.
 - Missing or initially blocked storage uses an in-memory fallback independently of
   `onError`; quota failures retain the real area. See [Fallback and SSR](#fallback-and-ssr).
-- Configuration and driver options are validated at runtime. Invalid identity/prefix
-  types, encryption flags or keys throw `TypeError`; invalid configuration leaves
-  the previous configuration unchanged.
+- Configuration and driver options are validated at runtime. Invalid identity or
+  prefix types, a prefix that does not end with a separator, encryption flags,
+  plaintext policy, error policy or keys throw `TypeError`. Storage methods also
+  reject a non-string key. Invalid configuration leaves the previous configuration
+  unchanged.
 - `resetConfig()` restores the defaults (useful in tests).
 
 ### Custom drivers
@@ -136,25 +141,37 @@ import { createStorage, resolveWebStorage } from 'crypto-storage-lite'
 // prefix instead of reading every value, and other apps' keys are untouched.
 const appStorage = createStorage(resolveWebStorage('localStorage'), {
 	id: 'my-app', // mixed into the authenticated data
-	prefix: 'my-app:', // prepended to every key in the storage area
-	encrypt: true // encrypt by default for this driver
+	prefix: 'my-app:', // prepended to every key; must end with a separator
+	encrypt: true, // encrypt by default for this driver
+	acceptPlain: false // reject leftover plaintext on read
 })
 ```
 
 `createStorage(resolveArea, options?)`
 
-| Option    | Default     | Meaning                                                         |
-| --------- | ----------- | --------------------------------------------------------------- |
-| `id`      | `'default'` | Authenticated identity, not a listing/deletion namespace        |
-| `prefix`  | `''`        | Exclusive key namespace; selection is by name rather than value |
-| `encrypt` | `undefined` | Default encryption for writes, overriding the global default    |
+| Option        | Default     | Meaning                                                               |
+| ------------- | ----------- | --------------------------------------------------------------------- |
+| `id`          | `'default'` | Authenticated identity, not a listing/deletion namespace              |
+| `prefix`      | `''`        | Exclusive key namespace; a non-empty prefix must end with a separator |
+| `encrypt`     | `undefined` | Driver write default. Omit it to follow the global default            |
+| `key`         | global key  | 32-byte key copied onto this driver; ignores later global changes     |
+| `onError`     | global      | Read-error policy for this driver. Writes and deletes still throw     |
+| `acceptPlain` | `true`      | When `false`, a `cs1p:` record fails with `DECRYPT_FAILED`            |
 
-Use distinct, non-overlapping prefixes for independent applications. A prefix
-owns every matching key: `keys()` lists unrecognised records, and `clear()` /
-`remove()` delete them, while `get()` / `has()` still require a recognised format
-tag. Without a prefix, listing and deletion select by the format tag, regardless
-of `id`; different identities do not isolate those operations. `clearAll()` always
-clears the entire underlying area, even on a namespaced driver.
+Use distinct, non-overlapping prefixes for independent applications. A non-empty
+prefix must end with a separator such as `app:` — `app` would also own `apple`.
+A prefix owns every matching key: `keys()` lists unrecognised records, and
+`clear()` / `remove()` delete them, while `get()` / `has()` still require a
+recognised format tag. Without a prefix, listing and deletion select by the
+format tag, regardless of `id`; different identities do not isolate those
+operations. `clearAll()` always clears the entire underlying area, even on a
+namespaced driver.
+
+`key`, `onError`, `encrypt` and `acceptPlain` are read from the options object when
+the driver is created, so mutating that object later has no effect.
+`configureStorage()` still supplies the key, the read-error policy and the
+encryption default when the driver left those unset. `acceptPlain: false` rejects
+plaintext on `get()` only; `has()` still reports that a tagged record exists.
 
 ### Fallback and SSR
 
@@ -164,13 +181,13 @@ and attempts to remove the probe even when verification fails. Unusable storage
 falls back to memory. A quota error does not hide existing data behind a fallback:
 reads keep using the real area and writes report `QUOTA_EXCEEDED`.
 
-After a successful probe, a blocked direct read in `get()` / `has()` downgrades
-to memory and reports `READ_FAILED` (subject to `onError`). This also applies to
-the ownership read before an unprefixed `remove()`, but deletion failures are
-never ignored. Key scans instead skip individual unreadable entries without
-changing the driver's storage mode. Blocked writes or underlying delete operations throw
-`STORAGE_UNAVAILABLE` without themselves downgrading. If the accessor later returns
-`null` or throws, the driver switches to memory independently of the operation.
+After a successful probe, a blocked direct read throws `READ_FAILED` and the
+driver stays on the real area, so the next successful read still sees stored
+data. `onError` applies to that failure in `get()` / `has()` only. The ownership
+read before an unprefixed `remove()` also throws `READ_FAILED`, and that failure
+is never ignored. Key scans skip individual unreadable entries. Blocked writes
+or deletes throw `STORAGE_UNAVAILABLE`. If the accessor later returns `null` or
+throws, the driver switches to memory.
 
 Once a driver falls back, it does not automatically reconnect or migrate data.
 Use `isPersistent` to observe its current storage mode. A new driver can probe
@@ -195,7 +212,8 @@ startup, never with a request-specific key or error handler.
 
 ### Errors
 
-`StorageError` carries a stable `code` for storage and data failures.
+`StorageError` carries a stable `code` for storage and data failures, and the
+logical `key` when the failure is about one record.
 Invalid configuration or options throw `TypeError`. Exceptions from error handlers
 and non-storage exceptions from validators propagate. `get()` / `has()` may turn storage failures into misses
 through `onError`, and key scans skip unreadable entries. Writes and deletes do
@@ -220,7 +238,7 @@ Prefer `isStorageError()` over `instanceof` — it also recognises errors from a
 second copy of the library (duplicate dependency, iframe).
 
 Codes: `CRYPTO_UNAVAILABLE`, `DECRYPT_FAILED`, `SERIALIZE_FAILED`, `PARSE_FAILED`,
-`QUOTA_EXCEEDED`, `STORAGE_UNAVAILABLE`, `READ_FAILED`, `WRITE_FAILED`.
+`VALIDATION_FAILED`, `QUOTA_EXCEEDED`, `STORAGE_UNAVAILABLE`, `READ_FAILED`, `WRITE_FAILED`.
 
 ### Values and fidelity
 
@@ -260,7 +278,9 @@ Be clear about the threat model before relying on this.
 - **Default encryption is not strict authenticated reading.** Reads accept plain
   `cs1p:` records even when encryption is enabled for writes. Someone who can
   modify storage can replace a whole encrypted record with valid plain JSON.
-  Validation may check its shape, but cannot establish its authenticity.
+  Validation may check its shape, but cannot establish its authenticity. Set
+  `acceptPlain: false` on a driver to reject those plaintext records with
+  `DECRYPT_FAILED`.
 - **Old ciphertext can be replayed under the same key and context.** Fresh IVs
   make repeated writes produce different ciphertexts but do not detect replay.
   Do not use storage values as proof of permissions or freshness; enforce those
@@ -297,7 +317,7 @@ pnpm build
 
 Tests cover the crypto layer (round-trip, tamper detection, context binding),
 the driver (values, ownership, encryption default, quotas, blocked storage,
-runtime downgrade) and the public API.
+per-driver key and error policy) and the public API.
 
 ## License
 

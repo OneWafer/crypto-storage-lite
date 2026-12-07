@@ -62,6 +62,7 @@ describe('onError policy', () => {
 		expect(driver.get('k')).toBeNull()
 		expect(seen).toHaveLength(1)
 		expect(seen[0]!.code).toBe('PARSE_FAILED')
+		expect(seen[0]!.key).toBe('k')
 	})
 
 	it('does not swallow errors that are not StorageError', () => {
@@ -178,6 +179,19 @@ describe('storage probes', () => {
 		expect(fake.raw.get('keep')).toBe('cs1p:"old"')
 	})
 
+	it('falls back when every probe name is already occupied', () => {
+		const fake = createFailableArea({ keep: 'cs1p:"stay"' })
+		const reading = vi.spyOn(fake.area, 'getItem').mockReturnValue('taken')
+		const writing = vi.spyOn(fake.area, 'setItem')
+		const driver = createStorage(() => fake.area)
+		expect(driver.isPersistent).toBe(false)
+		expect(reading).toHaveBeenCalledTimes(8)
+		expect(writing).not.toHaveBeenCalled()
+		driver.set('k', 'memory')
+		expect(driver.get('k')).toBe('memory')
+		expect(fake.raw.get('keep')).toBe('cs1p:"stay"')
+	})
+
 	it('falls back without throwing when probe cleanup is blocked', () => {
 		const fake = createFailableArea()
 		fake.fail(['removeItem'], namedError('SecurityError'))
@@ -260,15 +274,22 @@ describe('quota, blocked storage and fallback', () => {
 		expect(driver.get('k')).toBe(1)
 	})
 
-	it('downgrades at runtime when reads start being refused', () => {
+	it('stays on the real area when a later read is refused', () => {
 		const fake = createFailableArea()
 		const driver = createStorage(() => fake.area)
 		driver.set('a', 1)
-		fake.fail(['getItem'], namedError('SecurityError'))
+		let blocked = true
+		vi.spyOn(fake.area, 'getItem').mockImplementation(name => {
+			if (blocked) throw namedError('SecurityError')
+			return fake.raw.get(name) ?? null
+		})
 
-		expect(() => driver.get('a')).toThrowError(expect.objectContaining({ code: 'READ_FAILED' }))
-		expect(driver.isPersistent).toBe(false)
+		expect(() => driver.get('a')).toThrowError(expect.objectContaining({ code: 'READ_FAILED', key: 'a' }))
+		expect(driver.isPersistent).toBe(true)
+		blocked = false
+		expect(driver.get('a')).toBe(1)
 		driver.set('b', 2)
+		expect(fake.raw.has('b')).toBe(true)
 		expect(driver.get('b')).toBe(2)
 	})
 
@@ -317,9 +338,9 @@ describe('quota, blocked storage and fallback', () => {
 		const driver = createStorage(() => fake.area)
 		driver.get('k')
 		fake.fail(['getItem'], namedError('SecurityError'))
-		expect(() => driver.remove('k')).toThrowError(expect.objectContaining({ code: 'READ_FAILED' }))
+		expect(() => driver.remove('k')).toThrowError(expect.objectContaining({ code: 'READ_FAILED', key: 'k' }))
 		expect(fake.raw.get('k')).toBe('cs1p:1')
-		expect(driver.isPersistent).toBe(false)
+		expect(driver.isPersistent).toBe(true)
 		expect(handler).not.toHaveBeenCalled()
 	})
 
